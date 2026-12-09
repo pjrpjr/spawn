@@ -63,6 +63,16 @@ export function validateRecipients(recipients:readonly FeeRecipient[],expectedTo
 /** Internal compatibility reader: retain structural checks without imposing a new write invariant on stored policies. */
 export function normalizeEconomyPolicy(input:EconomyPolicyInput,{zeroWidth='refuse'}:{zeroWidth?:'refuse'|'visible'|'stored'}={}):Readonly<EconomyPolicy>{
  requireCondition(input!==null&&typeof input==='object'&&!Array.isArray(input),'UNKNOWN_POLICY_FIELD');
+ let proto:unknown;
+ let ownKeys:(string|symbol)[];
+ try{proto=Object.getPrototypeOf(input);ownKeys=Reflect.ownKeys(input);}catch{throw new LaunchError('INVALID_ECONOMY_POLICY');}
+ requireCondition(proto===Object.prototype||proto===null,'INVALID_ECONOMY_POLICY');
+ for(const key of ownKeys){
+  requireCondition(typeof key==='string','INVALID_ECONOMY_POLICY');
+  let desc:PropertyDescriptor|undefined;
+  try{desc=Object.getOwnPropertyDescriptor(input,key);}catch{throw new LaunchError('INVALID_ECONOMY_POLICY');}
+  requireCondition(desc!==undefined&&desc.enumerable===true,'INVALID_ECONOMY_POLICY');
+ }
  const raw=cloneStructured(input,'INVALID_ECONOMY_POLICY');
  onlyFields(raw,['economy_id','owner_id','version','fee_basis','basis_confirmed','approval_status','platform_recipient','other_recipients','allowed_actions','max_proposal_lamports','max_reserved_lamports','revoked','platform_share_bps','execution_mode'],'UNKNOWN_POLICY_FIELD');
  const supplied=raw as EconomyPolicy;requireCondition(supplied.platform_share_bps===undefined||supplied.platform_share_bps===2000,'INVALID_PLATFORM_SHARE');requireCondition(supplied.execution_mode===undefined||supplied.execution_mode==='human_review_only','INVALID_EXECUTION_MODE');
@@ -151,14 +161,43 @@ function requireUniqueEligibleProposalIds(audit:readonly EvaluatedEconomyProposa
   seen.add(item.proposal.proposal_id);
  }
 }
+function snapshotAuditEntry(raw:unknown):EvaluatedEconomyProposal{
+ requireCondition(raw!==null&&typeof raw==='object'&&!Array.isArray(raw),'INVALID_PROPOSAL_AUDIT');
+ let keys:string[];
+ try{keys=Object.keys(raw);}catch{throw new LaunchError('INVALID_PROPOSAL_AUDIT');}
+ const entry:Record<string,unknown>={};
+ for(const key of keys){
+  try{entry[key]=(raw as Record<string,unknown>)[key];}catch{throw new LaunchError('INVALID_PROPOSAL_AUDIT');}
+ }
+ if(entry.status==='blocked'){
+  if(entry.proposal!==null&&typeof entry.proposal==='object'&&!Array.isArray(entry.proposal)){
+   try{entry.proposal=cloneStructured(entry.proposal,'INVALID_PROPOSAL_AUDIT');}catch{/* Pre-#165 blocked entries may hold unvalidated proposals; keep raw reference so replay and new-item error precedence stay intact. */}
+  }
+  return entry as unknown as EvaluatedEconomyProposal;
+ }
+ return cloneStructured(entry,'INVALID_PROPOSAL_AUDIT') as unknown as EvaluatedEconomyProposal;
+}
+function snapshotAudit(audit:readonly EvaluatedEconomyProposal[]):EvaluatedEconomyProposal[]{
+ requireCondition(Array.isArray(audit),'INVALID_PROPOSAL_AUDIT');
+ let len:number;
+ try{len=audit.length;}catch{throw new LaunchError('INVALID_PROPOSAL_AUDIT');}
+ const snapshot:EvaluatedEconomyProposal[]=[];
+ for(let i=0;i<len;i++){
+  let present=false;
+  let item:unknown;
+  try{present=i in audit;if(present)item=audit[i];}catch{throw new LaunchError('INVALID_PROPOSAL_AUDIT');}
+  requireCondition(present,'INVALID_PROPOSAL_AUDIT');
+  snapshot.push(snapshotAuditEntry(item));
+ }
+ return snapshot;
+}
 export function evaluateEconomyProposal(binding:EconomyBinding,policy:EconomyPolicy,proposal:EconomyProposal,audit:readonly EvaluatedEconomyProposal[]):Readonly<EvaluatedEconomyProposal>{
  requireCondition(binding!==null&&typeof binding==='object'&&!Array.isArray(binding),'INVALID_ECONOMY_BINDING');
  const bindingSnapshot=cloneStructured(binding,'INVALID_ECONOMY_BINDING');
  requireCondition(policy!==null&&typeof policy==='object'&&!Array.isArray(policy),'INVALID_ECONOMY_POLICY');
  const normalizedPolicy=normalizeEconomyPolicy(policy);
- requireCondition(Array.isArray(audit),'INVALID_PROPOSAL_AUDIT');
- const auditSnapshot=cloneStructured(audit,'INVALID_PROPOSAL_AUDIT');
- for(let i=0;i<auditSnapshot.length;i++){requireCondition(i in auditSnapshot,'INVALID_PROPOSAL_AUDIT');requireStoredAuditEntry(auditSnapshot[i],{binding:bindingSnapshot,policy:normalizedPolicy});}requireUniqueEligibleProposalIds(auditSnapshot);
+ const auditSnapshot=snapshotAudit(audit);
+ for(let i=0;i<auditSnapshot.length;i++){requireStoredAuditEntry(auditSnapshot[i],{binding:bindingSnapshot,policy:normalizedPolicy});}requireUniqueEligibleProposalIds(auditSnapshot);
  requireCondition(proposal!==null&&typeof proposal==='object'&&!Array.isArray(proposal),'UNKNOWN_PROPOSAL_FIELD');
  const proposalSnapshot=cloneStructured(proposal,'UNKNOWN_PROPOSAL_FIELD');
  onlyFields(proposalSnapshot,['proposal_id','agent_id','owner_id','economy_id','policy_version','action','requested_lamports','reason'],'UNKNOWN_PROPOSAL_FIELD');
@@ -184,17 +223,15 @@ function isStoredEntry(audit:readonly EvaluatedEconomyProposal[],item:EvaluatedE
  });
 }
 export function recordEconomyProposal(audit:readonly EvaluatedEconomyProposal[],item:EvaluatedEconomyProposal):readonly Readonly<EvaluatedEconomyProposal>[] {
- const alreadyFrozenAudit=Array.isArray(audit)&&isDeeplyFrozen(audit);
- requireCondition(Array.isArray(audit),'INVALID_PROPOSAL_AUDIT');
- const auditSnapshot=cloneStructured(audit,'INVALID_PROPOSAL_AUDIT');
- for(let i=0;i<auditSnapshot.length;i++){requireCondition(i in auditSnapshot,'INVALID_PROPOSAL_AUDIT');requireStoredAuditEntry(auditSnapshot[i]);}requireUniqueEligibleProposalIds(auditSnapshot);
+ const auditSnapshot=snapshotAudit(audit);
+ for(let i=0;i<auditSnapshot.length;i++){requireStoredAuditEntry(auditSnapshot[i]);}requireUniqueEligibleProposalIds(auditSnapshot);
  requireCondition(item!==null&&typeof item==='object'&&!Array.isArray(item),'INVALID_EVALUATED_PROPOSAL');
  const itemSnapshot=cloneStructured(item,'INVALID_EVALUATED_PROPOSAL');
  onlyFields(itemSnapshot,['proposal','status','reason','can_sign','can_execute'],'INVALID_EVALUATED_PROPOSAL');
  requireCondition(itemSnapshot.can_sign===false&&itemSnapshot.can_execute===false&&(itemSnapshot.status==='blocked'||itemSnapshot.status==='eligible_human_review'),'INVALID_EVALUATED_PROPOSAL');
  // Saving a stored entry back unchanged is an idempotent replay. It is checked
  // before the new-item text rules, which that entry's older writer did not apply.
- if(isStoredEntry(auditSnapshot,itemSnapshot))return alreadyFrozenAudit?audit:frozen(auditSnapshot);
+ if(isStoredEntry(auditSnapshot,itemSnapshot))return audit;
  validateText(itemSnapshot.reason,160,'INVALID_EVALUATED_PROPOSAL');
  onlyFields(itemSnapshot.proposal,['proposal_id','agent_id','owner_id','economy_id','policy_version','action','requested_lamports','reason'],'UNKNOWN_PROPOSAL_FIELD');
  validateText(itemSnapshot.proposal.proposal_id,160,'INVALID_PROPOSAL_ID');validateText(itemSnapshot.proposal.agent_id,160,'INVALID_EVALUATED_PROPOSAL');validateText(itemSnapshot.proposal.owner_id,160,'INVALID_EVALUATED_PROPOSAL');validateText(itemSnapshot.proposal.economy_id,160,'INVALID_EVALUATED_PROPOSAL');requireCondition(Number.isSafeInteger(itemSnapshot.proposal.policy_version)&&itemSnapshot.proposal.policy_version>0,'INVALID_EVALUATED_PROPOSAL');validateText(itemSnapshot.proposal.action,160,'INVALID_EVALUATED_PROPOSAL');validateText(itemSnapshot.proposal.reason,2000,'INVALID_PROPOSAL_REASON',{zeroWidth:'visible'});const requested=lamports(itemSnapshot.proposal.requested_lamports);
@@ -202,7 +239,7 @@ export function recordEconomyProposal(audit:readonly EvaluatedEconomyProposal[],
   requireCondition(actions.includes(itemSnapshot.proposal.action),'INVALID_EVALUATED_PROPOSAL');
   requireCondition(itemSnapshot.proposal.action!=='report'||requested===0n,'INVALID_EVALUATED_PROPOSAL');
  }
- const previous=auditSnapshot.find(entry=>entry.proposal.proposal_id===itemSnapshot.proposal.proposal_id);
- if(previous){requireCondition(canonicalJson(previous)===canonicalJson(itemSnapshot),'PROPOSAL_CONFLICT');return alreadyFrozenAudit?audit:frozen(auditSnapshot);}
+ const previous=auditSnapshot.find(entry=>{try{return entry.proposal.proposal_id===itemSnapshot.proposal.proposal_id;}catch{return false;}});
+ if(previous){requireCondition(canonicalJson(previous)===canonicalJson(itemSnapshot),'PROPOSAL_CONFLICT');return audit;}
  return frozen([...auditSnapshot,frozen(itemSnapshot)]);
 }
